@@ -10,7 +10,7 @@ $query = "SELECT p.id, p.user_id, p.amount, p.currency, p.payment_method, p.send
           FROM payments p JOIN users u ON p.user_id = u.id 
           LEFT JOIN statements s ON s.matched_payment_id = p.id
           WHERE p.status = 'Approved' AND p.paid_status = 'unpaid' AND p.payout_group_id IS NULL
-          ORDER BY p.user_id, COALESCE(s.tx_date, p.transfer_date, p.date) DESC, p.id DESC";
+          ORDER BY p.user_id, p.date DESC";
 $result = $db->query($query);
 
 $payments_by_user = [];
