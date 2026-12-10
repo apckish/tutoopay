@@ -5,8 +5,8 @@ $db = get_db();
 
 // Get all approved + unpaid payments grouped by user, with matched statement amounts
 $query = "SELECT p.id, p.user_id, p.amount, p.currency, p.payment_method, p.sender_name, p.date, p.transfer_date, p.status, p.paid_status, p.matched_tx_id, p.wallet_address as payment_wallet, p.receipt_url,
-          u.full_name as user_name, u.email as user_email, u.wallet_address as user_wallet_address, u.wallet_name, u.wallet_qr_url, u.whitelisted, u.commission_pct,
-          s.gross as stmt_gross, s.net as stmt_net, s.currency as stmt_currency
+          u.full_name as user_name, u.email as user_email, u.wallet_address as user_wallet_address, u.wallet_name, u.wallet_qr_url, u.bep20_address, u.bep20_qr_url, u.bep20_updated_at, u.trc20_address, u.trc20_qr_url, u.trc20_updated_at, u.whitelisted, u.commission_pct,
+          s.gross as stmt_gross, s.net as stmt_net, s.currency as stmt_currency, s.tx_date as stmt_date
           FROM payments p JOIN users u ON p.user_id = u.id 
           LEFT JOIN statements s ON s.matched_payment_id = p.id
           WHERE p.status = 'Approved' AND p.paid_status = 'unpaid' AND p.payout_group_id IS NULL
@@ -17,6 +17,9 @@ $payments_by_user = [];
 while ($row = $result->fetch_assoc()) {
     $uid = intval($row['user_id']);
     $row['amount'] = floatval($row['amount']);
+    // Show the statement (transaction) date, not the submission/approval timestamp
+    $row['submitted_date'] = $row['date'];
+    $row['date'] = ($row['stmt_date'] ?? '') ?: (($row['transfer_date'] ?? '') ?: $row['date']);
     
     // Use statement amount (what was actually received) if a matched statement exists
     $stmt_net = $row['stmt_net'] !== null ? floatval($row['stmt_net']) : null;
@@ -53,6 +56,12 @@ while ($row = $result->fetch_assoc()) {
             'user_wallet_address' => $row['user_wallet_address'] ?? '',
             'wallet_name' => $row['wallet_name'] ?? '',
             'wallet_qr_url' => $row['wallet_qr_url'] ?? '',
+            'bep20_address' => $row['bep20_address'] ?? '',
+            'bep20_qr_url' => $row['bep20_qr_url'] ?? '',
+            'bep20_updated_at' => $row['bep20_updated_at'] ?? '',
+            'trc20_address' => $row['trc20_address'] ?? '',
+            'trc20_qr_url' => $row['trc20_qr_url'] ?? '',
+            'trc20_updated_at' => $row['trc20_updated_at'] ?? '',
             'whitelisted' => $row['whitelisted'],
             'commission_pct' => $row['commission_pct'],
             'payments' => [],
@@ -78,7 +87,7 @@ while ($row = $log_result->fetch_assoc()) {
     if (!isset($payments_by_user[$uid])) {
         // User has admin/direct paid but no approved payments - still show them
         // Look up user info
-        $u_stmt = $db->prepare("SELECT full_name, email, wallet_address, wallet_name, wallet_qr_url, whitelisted, commission_pct FROM users WHERE id = ?");
+        $u_stmt = $db->prepare("SELECT full_name, email, wallet_address, wallet_name, wallet_qr_url, bep20_address, bep20_qr_url, bep20_updated_at, trc20_address, trc20_qr_url, trc20_updated_at, whitelisted, commission_pct FROM users WHERE id = ?");
         $u_stmt->bind_param("i", $uid);
         $u_stmt->execute();
         $u_row = $u_stmt->get_result()->fetch_assoc();
@@ -91,6 +100,12 @@ while ($row = $log_result->fetch_assoc()) {
             'user_wallet_address' => $u_row['wallet_address'] ?? '',
             'wallet_name' => $u_row['wallet_name'] ?? '',
             'wallet_qr_url' => $u_row['wallet_qr_url'] ?? '',
+            'bep20_address' => $u_row['bep20_address'] ?? '',
+            'bep20_qr_url' => $u_row['bep20_qr_url'] ?? '',
+            'bep20_updated_at' => $u_row['bep20_updated_at'] ?? '',
+            'trc20_address' => $u_row['trc20_address'] ?? '',
+            'trc20_qr_url' => $u_row['trc20_qr_url'] ?? '',
+            'trc20_updated_at' => $u_row['trc20_updated_at'] ?? '',
             'whitelisted' => intval($u_row['whitelisted'] ?? 0),
             'commission_pct' => floatval($u_row['commission_pct'] ?? 20),
             'payments' => [],
@@ -119,3 +134,4 @@ usort($users_list, function($a, $b) { return strcasecmp($a['user_name'], $b['use
 
 json_response(['users' => $users_list, 'total_users' => count($users_list)]);
 ?>
+
