@@ -123,8 +123,15 @@ if (!empty($deduction_log_ids)) {
 $total_approved_usd = round($total_approved_usd, 2);
 $total_deductions = round($total_deductions, 2);
 $commission_amount = round($total_approved_usd * ($commission_pct / 100), 2);
-$payout_amount = round($total_approved_usd - $commission_amount - $exchange_fee - $total_deductions, 2);
-if ($manual && $payout_amount < 0) $payout_amount = 0.0;
+$raw_payout_amount = round($total_approved_usd - $commission_amount - $exchange_fee - $total_deductions, 2);
+$payout_amount = $raw_payout_amount;
+$carryover_credit = 0.0;
+if ($manual && $raw_payout_amount < 0) {
+    $payout_amount = 0.0;
+    if ($total_deductions > 0) {
+        $carryover_credit = round(min($total_deductions, abs($raw_payout_amount)), 2);
+    }
+}
 
 $admin_user = $_SESSION['admin_username'] ?? 'admin';
 $group_id = 'grp_' . time() . '_' . $user_id;
@@ -136,45 +143,95 @@ if ($manual) {
     // so they no longer reappear in Approved & Pay, exactly like a CoinEx payout did.
     $withdraw_id = 'manual';
     $note = 'manual: ' . $description;
+    $payment_ids_str = implode(',', $valid_payment_ids);
+    $carryover_log_id = 0;
 
-    $paid_placeholders = implode(',', array_fill(0, count($valid_payment_ids), '?'));
-    $paid_types = str_repeat('i', count($valid_payment_ids));
-    $paid_stmt = $db->prepare("UPDATE payments SET paid_status = 'paid', payout_group_id = '$group_id', coinex_withdraw_id = ?, usdt_amount = ? WHERE id IN ($paid_placeholders)");
-    $paid_bind = array_merge([$withdraw_id, $payout_amount], $valid_payment_ids);
-    $paid_bind_types = 'sd' . $paid_types;
-    $paid_stmt->bind_param($paid_bind_types, ...$paid_bind);
-    $paid_stmt->execute();
-    $paid_stmt->close();
+    $db->begin_transaction();
+    try {
+        $paid_placeholders = implode(',', array_fill(0, count($valid_payment_ids), '?'));
+        $paid_types = str_repeat('i', count($valid_payment_ids));
+        $paid_stmt = $db->prepare("UPDATE payments SET paid_status = 'paid', payout_group_id = ?, coinex_withdraw_id = ?, usdt_amount = ? WHERE id IN ($paid_placeholders) AND user_id = ? AND status = 'Approved' AND paid_status = 'unpaid' AND payout_group_id IS NULL");
+        $paid_bind = array_merge([$group_id, $withdraw_id, $payout_amount], $valid_payment_ids, [$user_id]);
+        $paid_bind_types = 'ssd' . $paid_types . 'i';
+        $paid_stmt->bind_param($paid_bind_types, ...$paid_bind);
+        if (!$paid_stmt->execute()) {
+            throw new Exception('Failed to update payments: ' . $paid_stmt->error);
+        }
+        $paid_affected = $paid_stmt->affected_rows;
+        $paid_stmt->close();
+        if ($paid_affected !== count($valid_payment_ids)) {
+            throw new Exception('CONFLICT:One or more selected claims were already settled. Please refresh and try again.');
+        }
 
-    // Consume any selected prior manual/direct payment logs so they stop showing as Prior Payouts.
-    if (!empty($valid_deduction_ids)) {
-        $ded_placeholders = implode(',', array_fill(0, count($valid_deduction_ids), '?'));
-        $ded_types = str_repeat('i', count($valid_deduction_ids));
-        $ded_stmt = $db->prepare("UPDATE payment_logs SET payout_group_id = '$group_id' WHERE id IN ($ded_placeholders)");
-        $ded_stmt->bind_param($ded_types, ...$valid_deduction_ids);
-        $ded_stmt->execute();
-        $ded_stmt->close();
+        // Consume any selected prior manual/direct payment logs so they stop showing as Prior Payouts.
+        if (!empty($valid_deduction_ids)) {
+            $ded_placeholders = implode(',', array_fill(0, count($valid_deduction_ids), '?'));
+            $ded_types = str_repeat('i', count($valid_deduction_ids));
+            $ded_stmt = $db->prepare("UPDATE payment_logs SET payout_group_id = ? WHERE id IN ($ded_placeholders) AND user_id = ? AND payout_group_id IS NULL");
+            $ded_bind = array_merge([$group_id], $valid_deduction_ids, [$user_id]);
+            $ded_bind_types = 's' . $ded_types . 'i';
+            $ded_stmt->bind_param($ded_bind_types, ...$ded_bind);
+            if (!$ded_stmt->execute()) {
+                throw new Exception('Failed to consume prior payouts: ' . $ded_stmt->error);
+            }
+            $ded_affected = $ded_stmt->affected_rows;
+            $ded_stmt->close();
+            if ($ded_affected !== count($valid_deduction_ids)) {
+                throw new Exception('CONFLICT:One or more selected prior payouts were already consumed by another settlement. Please refresh and try again.');
+            }
+        }
+
+        // Log the manual settlement.
+        $log_stmt = $db->prepare("INSERT INTO payment_logs (payment_id, user_id, user_name, user_email, wallet_address, usdt_amount, statement_id, statement_tx_id, statement_source, coinex_withdraw_id, action, admin_user, payout_group_id) VALUES (0, ?, ?, ?, ?, ?, 0, ?, 'manual', ?, 'multi_payout', ?, ?)");
+        $log_stmt->bind_param("isssdssss", $user_id, $user_name, $user_email, $user_wallet, $payout_amount, $payment_ids_str, $note, $admin_user, $group_id);
+        if (!$log_stmt->execute()) {
+            throw new Exception('Failed to log manual settlement: ' . $log_stmt->error);
+        }
+        $log_stmt->close();
+
+        // If prior payout deductions exceeded the net amount due, carry the leftover credit forward
+        // as an ungrouped deduction log so it automatically applies on the user's next payout.
+        if ($carryover_credit > 0) {
+            $carry_note = 'carryover:' . $group_id;
+            $carry_stmt = $db->prepare("INSERT INTO payment_logs (payment_id, user_id, user_name, user_email, wallet_address, usdt_amount, statement_id, statement_tx_id, statement_source, coinex_withdraw_id, action, admin_user) VALUES (0, ?, ?, ?, ?, ?, 0, ?, 'carryover', ?, 'manual_paid', ?)");
+            $carry_stmt->bind_param("isssdsss", $user_id, $user_name, $user_email, $user_wallet, $carryover_credit, $payment_ids_str, $carry_note, $admin_user);
+            if (!$carry_stmt->execute()) {
+                throw new Exception('Failed to record carryover credit: ' . $carry_stmt->error);
+            }
+            $carryover_log_id = intval($db->insert_id);
+            $carry_stmt->close();
+        }
+
+        $db->commit();
+    } catch (Throwable $e) {
+        $db->rollback();
+        $db->close();
+        $err = $e->getMessage();
+        if (strpos($err, 'CONFLICT:') === 0) {
+            json_error(substr($err, 9), 409);
+        }
+        json_error('Manual settlement failed: ' . $err, 500);
     }
 
-    // Log the manual settlement.
-    $log_stmt = $db->prepare("INSERT INTO payment_logs (payment_id, user_id, user_name, user_email, wallet_address, usdt_amount, statement_id, statement_tx_id, statement_source, coinex_withdraw_id, action, admin_user, payout_group_id) VALUES (0, ?, ?, ?, ?, ?, 0, ?, 'manual', ?, 'multi_payout', ?, ?)");
-    $payment_ids_str = implode(',', $valid_payment_ids);
-    $log_stmt->bind_param("isssdssss", $user_id, $user_name, $user_email, $user_wallet, $payout_amount, $payment_ids_str, $note, $admin_user, $group_id);
-    $log_stmt->execute();
-    $log_stmt->close();
-
     $db->close();
+    $msg = 'Manual payment settled (' . count($valid_payment_ids) . ' claim(s) marked paid)';
+    if ($carryover_credit > 0) {
+        $msg .= '; $' . number_format($carryover_credit, 2) . ' carried over as deduction for next payout';
+    }
     json_response([
         'success' => true,
-        'message' => 'Manual payment settled (' . count($valid_payment_ids) . ' claim(s) marked paid)',
+        'message' => $msg,
         'manual' => true,
         'group_id' => $group_id,
         'description' => $description,
         'total_approved' => $total_approved_usd,
         'commission_pct' => $commission_pct,
         'commission_amount' => $commission_amount,
+        'exchange_fee' => $exchange_fee,
         'total_deductions' => $total_deductions,
         'payout_amount' => $payout_amount,
+        'carryover_credit' => $carryover_credit,
+        'carryover_log_id' => $carryover_log_id,
         'payments_count' => count($valid_payment_ids),
         'deductions_count' => count($valid_deduction_ids),
     ]);
