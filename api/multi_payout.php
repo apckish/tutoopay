@@ -123,8 +123,15 @@ if (!empty($deduction_log_ids)) {
 $total_approved_usd = round($total_approved_usd, 2);
 $total_deductions = round($total_deductions, 2);
 $commission_amount = round($total_approved_usd * ($commission_pct / 100), 2);
-$payout_amount = round($total_approved_usd - $commission_amount - $exchange_fee - $total_deductions, 2);
-if ($manual && $payout_amount < 0) $payout_amount = 0.0;
+$raw_payout_amount = round($total_approved_usd - $commission_amount - $exchange_fee - $total_deductions, 2);
+$payout_amount = $raw_payout_amount;
+$carryover_credit = 0.0;
+if ($manual && $raw_payout_amount < 0) {
+    $payout_amount = 0.0;
+    if ($total_deductions > 0) {
+        $carryover_credit = round(min($total_deductions, abs($raw_payout_amount)), 2);
+    }
+}
 
 $admin_user = $_SESSION['admin_username'] ?? 'admin';
 $group_id = 'grp_' . time() . '_' . $user_id;
@@ -163,18 +170,37 @@ if ($manual) {
     $log_stmt->execute();
     $log_stmt->close();
 
+    // If prior payout deductions exceeded the net amount due, carry the leftover credit forward
+    // as an ungrouped deduction log so it automatically applies on the user's next payout.
+    $carryover_log_id = 0;
+    if ($carryover_credit > 0) {
+        $carry_note = 'carryover:' . $group_id;
+        $carry_stmt = $db->prepare("INSERT INTO payment_logs (payment_id, user_id, user_name, user_email, wallet_address, usdt_amount, statement_id, statement_tx_id, statement_source, coinex_withdraw_id, action, admin_user) VALUES (0, ?, ?, ?, ?, ?, 0, ?, 'carryover', ?, 'manual_paid', ?)");
+        $carry_stmt->bind_param("isssdsss", $user_id, $user_name, $user_email, $user_wallet, $carryover_credit, $payment_ids_str, $carry_note, $admin_user);
+        $carry_stmt->execute();
+        $carryover_log_id = intval($db->insert_id);
+        $carry_stmt->close();
+    }
+
     $db->close();
+    $msg = 'Manual payment settled (' . count($valid_payment_ids) . ' claim(s) marked paid)';
+    if ($carryover_credit > 0) {
+        $msg .= '; $' . number_format($carryover_credit, 2) . ' carried over as deduction for next payout';
+    }
     json_response([
         'success' => true,
-        'message' => 'Manual payment settled (' . count($valid_payment_ids) . ' claim(s) marked paid)',
+        'message' => $msg,
         'manual' => true,
         'group_id' => $group_id,
         'description' => $description,
         'total_approved' => $total_approved_usd,
         'commission_pct' => $commission_pct,
         'commission_amount' => $commission_amount,
+        'exchange_fee' => $exchange_fee,
         'total_deductions' => $total_deductions,
         'payout_amount' => $payout_amount,
+        'carryover_credit' => $carryover_credit,
+        'carryover_log_id' => $carryover_log_id,
         'payments_count' => count($valid_payment_ids),
         'deductions_count' => count($valid_deduction_ids),
     ]);

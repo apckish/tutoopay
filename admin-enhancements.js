@@ -793,11 +793,18 @@
       return '#' + id + ' ' + Number(amt).toFixed(2) + ' ' + (p.approved_currency || p.currency || 'USD');
     });
     var netName = cur.net === 'BSC' ? 'BEP20' : 'TRC20';
+    var carryover = cur.carryover || 0;
+    if (!carryover && cur.ded > 0) {
+      var rawNet = Math.round((cur.gross - cur.comm - cur.fee - cur.ded) * 100) / 100;
+      if (rawNet < 0) carryover = Math.round(Math.min(cur.ded, Math.abs(rawNet)) * 100) / 100;
+    }
     var msg = 'Mark ' + paymentIds.length + ' ticked payment(s) as PAID (manual, "TRUST") for ' + email + '?\n\n' + labels.join('\n') +
       '\n\nGross: $' + Number(cur.gross).toFixed(2) + '\nCommission: -$' + Number(cur.comm).toFixed(2) +
       '\nTransfer fee (' + netName + '): -$' + Number(cur.fee).toFixed(2) +
       (dedIds.length ? '\nPrior payouts (' + dedIds.length + '): -$' + Number(cur.ded).toFixed(2) : '') +
-      '\nNet: $' + Number(cur.payout).toFixed(2) + ' USDT' + (cur.wallet ? '\nWallet: ' + cur.wallet : '') +
+      '\nNet: $' + Number(cur.payout).toFixed(2) + ' USDT' +
+      (carryover > 0 ? '\nCarryover credit to next payout: -$' + Number(carryover).toFixed(2) + ' USDT' : '') +
+      (cur.wallet ? '\nWallet: ' + cur.wallet : '') +
       '\n\nUnticked payments stay in Approved & Pay.';
     if (!confirm(msg)) return;
 
@@ -822,6 +829,9 @@
     .then(function(r) { return r.json(); })
     .then(function(data) {
       if (data && data.success) {
+        if (data.carryover_credit > 0) {
+          alert('Settled! Remaining $' + Number(data.carryover_credit).toFixed(2) + ' USDT saved as carryover deduction for the next payout.');
+        }
         cacheBuilt = false;
         var allBtns = document.querySelectorAll('button');
         for (var b = 0; b < allBtns.length; b++) {
